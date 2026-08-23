@@ -3,10 +3,6 @@ package quorumledger
 import (
 	"context"
 	"fmt"
-	"runtime"
-
-	"github.com/LYH2263/go-quorumledger/internal/clone"
-	"github.com/LYH2263/go-quorumledger/internal/validate"
 )
 
 // Append 提交写入；本地算一票，其余票需通过 AckWrite 收集。
@@ -15,51 +11,19 @@ func (e *Engine) Append(ctx context.Context, key string, value []byte) (*WriteRe
 		return nil, err
 	}
 	e.mu.Lock()
+	defer e.mu.Unlock()
 	if e.closed {
-		e.mu.Unlock()
 		return nil, ErrClosed
 	}
 	if e.idx.Count() >= e.opts.MaxEntries {
-		e.mu.Unlock()
 		return nil, fmt.Errorf("%w: capacity", ErrInvalid)
 	}
-	if err := validate.NonEmpty("key", key); err != nil {
-		e.mu.Unlock()
-		return nil, fmt.Errorf("%w: %v", ErrInvalid, err)
-	}
-	seq := e.nextSeq + 1
-	e.mu.Unlock()
-	runtime.Gosched()
-	runtime.Gosched()
-	e.mu.Lock()
-	e.nextSeq = seq
-	ballot := e.ballot.Next()
-	needed := e.acks.Needed()
-	now := e.opts.Clock.Now()
-	writer := e.opts.ReplicaID
-	e.mu.Unlock()
-	runtime.Gosched()
-	runtime.Gosched()
-	e.mu.Lock()
-	ent := &Entry{
-		Seq:       seq,
-		Key:       key,
-		Value:     clone.Bytes(value),
-		Phase:     PhasePending,
-		Ballot:    ballot,
-		Acks:      1,
-		Needed:    needed,
-		Writer:    writer,
-		CreatedAt: now,
-	}
-	if err := e.idx.Put(ent); err != nil {
-		e.mu.Unlock()
+	// 序号分配与入库在 appendLocal 内同一把锁下原子完成，中间绝不释放锁：
+	// 否则并发 Append 会读到同一 nextSeq 造成序号撞车、条目丢失，并在副本
+	// 同步时形成序号缺口（ErrSyncGap）。
+	ent, err := e.appendLocal(key, value, e.opts.ReplicaID)
+	if err != nil {
 		return nil, err
-	}
-	_, _ = e.acks.Ack(e.opts.ReplicaID, ent.Seq)
-	promoted, _ := e.promoteIfReady(ent.Seq)
-	if promoted != nil {
-		ent = promoted
 	}
 	if e.audit != nil {
 		_ = e.audit.Log("append", key)
@@ -70,15 +34,13 @@ func (e *Engine) Append(ctx context.Context, key string, value []byte) (*WriteRe
 	} else {
 		e.metrics.OK()
 	}
-	res := &WriteResult{
+	return &WriteResult{
 		Seq:       ent.Seq,
 		Phase:     ent.Phase,
 		Acks:      ent.Acks,
 		Needed:    ent.Needed,
 		Committed: committed,
-	}
-	e.mu.Unlock()
-	return res, nil
+	}, nil
 }
 
 // AppendWithReplicaAcks 模拟一次性收集多副本确认（管理/测试用）。
